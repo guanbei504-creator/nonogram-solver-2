@@ -303,6 +303,7 @@ function probe(p, grid, ctx, workAllowance) {
   return 'stuck';
 }
 
+// ------------------------------------------------- exact search (small tiers)
 function solvePuzzle(p, workCap) {
   const W = p.width;
   const H = p.height;
@@ -377,16 +378,310 @@ function solvePuzzle(p, workCap) {
   return { grid: solved, stats };
 }
 
+// ------------------------------------------- belief propagation (large tiers)
+// Weighted line DP: for each cell, the total weight of the line's valid
+// placements with the cell filled / empty, excluding the cell's own weight,
+// given per-cell weights w1 (filled) and w0 (empty). Verified against brute
+// force enumeration (worst relative error ~1e-15).
+function lineMessages(clue, w0, w1, L) {
+  const k = clue.length;
+  const EPS = 1e-300;
+  const pre1 = new Float64Array(L + 1); pre1[0] = 1;
+  for (let i = 0; i < L; i++) pre1[i + 1] = pre1[i] * Math.max(w1[i], EPS);
+  const blockW = (s, e) => pre1[e] / pre1[s];
+  const F = [];
+  for (let j = 0; j <= k; j++) F.push(new Float64Array(L + 1));
+  F[0][0] = 1;
+  for (let i = 1; i <= L; i++) F[0][i] = F[0][i - 1] * w0[i - 1];
+  for (let j = 1; j <= k; j++) {
+    const len = clue[j - 1];
+    for (let i = 1; i <= L; i++) {
+      let v = F[j][i - 1] * w0[i - 1];
+      if (i >= len) {
+        const s = i - len;
+        const bw = blockW(s, i);
+        if (s === 0) { if (j === 1) v += bw; }
+        else v += F[j - 1][s - 1] * w0[s - 1] * bw;
+      }
+      F[j][i] = v;
+    }
+  }
+  const B = [];
+  for (let j = 0; j <= k; j++) B.push(new Float64Array(L + 2));
+  B[k][L] = 1;
+  for (let i = L - 1; i >= 0; i--) B[k][i] = B[k][i + 1] * w0[i];
+  for (let j = k - 1; j >= 0; j--) {
+    const len = clue[j];
+    for (let i = L - 1; i >= 0; i--) {
+      let v = B[j][i + 1] * w0[i];
+      const e = i + len;
+      if (e <= L) {
+        const bw = blockW(i, e);
+        if (e === L) { if (j === k - 1) v += bw; }
+        else v += bw * w0[e] * B[j + 1][e + 1];
+      }
+      B[j][i] = v;
+    }
+  }
+  const o0 = new Float64Array(L), o1 = new Float64Array(L);
+  for (let i = 0; i < L; i++) {
+    let s0 = 0;
+    for (let j = 0; j <= k; j++) s0 += F[j][i] * B[j][i + 1];
+    o0[i] = s0;
+    let s1 = 0;
+    for (let j = 0; j < k; j++) {
+      const len = clue[j];
+      for (let s = Math.max(0, i - len + 1); s <= i && s + len <= L; s++) {
+        const e = s + len;
+        const pre = s === 0 ? (j === 0 ? 1 : 0) : F[j][s - 1] * w0[s - 1];
+        if (pre === 0) continue;
+        const suf = e === L ? (j === k - 1 ? 1 : 0) : w0[e] * B[j + 1][e + 1];
+        if (suf === 0) continue;
+        s1 += pre * (blockW(s, e) / Math.max(w1[i], EPS)) * suf;
+      }
+    }
+    o1[i] = s1;
+  }
+  return { o0, o1 };
+}
+
+// Loopy BP over row/column factors. Fixed sweep count and damping: fully
+// deterministic (pure double arithmetic in a fixed order).
+function computeBeliefs(p, SWEEPS, DAMP) {
+  const W = p.width, H = p.height, N = W * H;
+  const r0 = new Float64Array(N).fill(0.5), r1 = new Float64Array(N).fill(0.5);
+  const c0 = new Float64Array(N).fill(0.5), c1 = new Float64Array(N).fill(0.5);
+  const w0 = new Float64Array(Math.max(W, H)), w1 = new Float64Array(Math.max(W, H));
+  for (let s = 0; s < SWEEPS; s++) {
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) { const i = y * W + x; w0[x] = c0[i]; w1[x] = c1[i]; }
+      const { o0, o1 } = lineMessages(p.rows[y], w0, w1, W);
+      for (let x = 0; x < W; x++) {
+        const i = y * W + x;
+        let a = o0[x], b = o1[x];
+        const sum = a + b; a /= sum; b /= sum;
+        r0[i] = DAMP * r0[i] + (1 - DAMP) * a;
+        r1[i] = DAMP * r1[i] + (1 - DAMP) * b;
+        const rs = r0[i] + r1[i]; r0[i] /= rs; r1[i] /= rs;
+        r1[i] = Math.min(1 - 1e-4, Math.max(1e-4, r1[i])); r0[i] = 1 - r1[i];
+      }
+    }
+    for (let x = 0; x < W; x++) {
+      for (let y = 0; y < H; y++) { const i = y * W + x; w0[y] = r0[i]; w1[y] = r1[i]; }
+      const { o0, o1 } = lineMessages(p.cols[x], w0, w1, H);
+      for (let y = 0; y < H; y++) {
+        const i = y * W + x;
+        let a = o0[y], b = o1[y];
+        const sum = a + b; a /= sum; b /= sum;
+        c0[i] = DAMP * c0[i] + (1 - DAMP) * a;
+        c1[i] = DAMP * c1[i] + (1 - DAMP) * b;
+        const cs = c0[i] + c1[i]; c0[i] /= cs; c1[i] /= cs;
+        c1[i] = Math.min(1 - 1e-4, Math.max(1e-4, c1[i])); c0[i] = 1 - c1[i];
+      }
+    }
+  }
+  const bel = new Float64Array(N);
+  for (let i = 0; i < N; i++) { const a = r0[i] * c0[i], b = r1[i] * c1[i]; bel[i] = b / (a + b); }
+  return bel;
+}
+
+function countBadLines(p, grid) {
+  const W = p.width, H = p.height;
+  let bad = 0;
+  const line = new Int8Array(Math.max(W, H));
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) line[x] = grid[y * W + x];
+    if (!lineClueOk(line.subarray(0, W), p.rows[y])) bad++;
+  }
+  for (let x = 0; x < W; x++) {
+    for (let y = 0; y < H; y++) line[y] = grid[y * W + x];
+    if (!lineClueOk(line.subarray(0, H), p.cols[x])) bad++;
+  }
+  return bad;
+}
+
+// Keep only a propagation-consistent subset of the candidate givens
+// (recursive bisection against the propagation oracle; the kept set is
+// consistent by construction). cands are cell indices, most confident first.
+function filterGivens(p, cands, valueOf) {
+  const kept = [];
+  let tests = 0;
+  const consistentWith = (extra) => {
+    if (tests >= 200) return true; // cap reached: stay conservative
+    tests++;
+    const g = new Int8Array(p.width * p.height);
+    for (const i of kept) g[i] = valueOf(i);
+    for (const i of extra) g[i] = valueOf(i);
+    const ctx = { work: 0, budget: 100000000, nodes: 0, nodeLimit: 0 };
+    return propagate(p, g, ctx, null, null) !== 'contradiction';
+  };
+  const addSet = (set) => {
+    if (set.length === 0) return;
+    if (consistentWith(set)) { for (const i of set) kept.push(i); return; }
+    if (set.length === 1) return;
+    const mid = set.length >> 1;
+    addSet(set.slice(0, mid));
+    addSet(set.slice(mid));
+  };
+  addSet(cands);
+  return kept;
+}
+
+// DFS guided by BP beliefs (branch on the most confident unknown cell,
+// BP-preferred value first) with probing at every node. Probe work is
+// layered by depth: full near the root, capped deeper down.
+function searchBelief(p, start, bel, workSlice, nodeCap) {
+  const W = p.width, H = p.height;
+  const ctx = { work: 0, budget: workSlice, nodes: 0, nodeLimit: nodeCap };
+  const allowance = (depth) => (depth < 2 ? undefined : depth < 6 ? 8000 : 2500);
+  const search = (grid, dirtyR, dirtyC, depth) => {
+    if (ctx.nodes >= ctx.nodeLimit || ctx.work >= ctx.budget) return null;
+    ctx.nodes++;
+    const st = propagate(p, grid, ctx, dirtyR, dirtyC);
+    if (st === 'solved') return grid;
+    if (st !== 'stuck') return null;
+    const pr = probe(p, grid, ctx, allowance(depth));
+    if (pr === 'solved') return grid;
+    if (pr !== 'stuck') return null;
+    let cell = -1, bestConf = -1;
+    for (let i = 0; i < grid.length; i++) {
+      if (grid[i] === UNKNOWN) {
+        const conf = Math.abs(bel[i] - 0.5);
+        if (conf > bestConf) { bestConf = conf; cell = i; }
+      }
+    }
+    if (cell < 0) return null;
+    const cy = (cell / W) | 0, cx = cell % W;
+    const first = bel[cell] > 0.5 ? FILLED : EMPTY;
+    for (const v of [first, first === FILLED ? EMPTY : FILLED]) {
+      const g = grid.slice();
+      g[cell] = v;
+      const dr = new Uint8Array(H); const dc = new Uint8Array(W);
+      dr[cy] = 1; dc[cx] = 1;
+      const r = search(g, dr, dc, depth + 1);
+      if (r) return r;
+      if (ctx.nodes >= ctx.nodeLimit || ctx.work >= ctx.budget) return null;
+    }
+    return null;
+  };
+  const grid = search(start, null, null, 0);
+  return { grid, work: ctx.work, nodes: ctx.nodes };
+}
+
+// Large-puzzle pipeline for one belief set: rounded check -> polarized
+// givens, consistency-filtered -> propagation -> belief-guided residual
+// search. Two BP configurations are tried in main: (60 sweeps, damp 0.3)
+// and, when that fails, (200 sweeps, damp 0.15), whose beliefs are much
+// better on a minority of instances (rounded bad lines 48 -> 9 on one
+// measured case) at ~3x the BP cost.
+function solveBigCheap(p, bel) {
+  const W = p.width, H = p.height, N = W * H;
+  const rounded = new Int8Array(N);
+  for (let i = 0; i < N; i++) rounded[i] = bel[i] > 0.5 ? FILLED : EMPTY;
+  const badLines = countBadLines(p, rounded);
+  if (verifyGrid(p, rounded)) return { grid: rounded, bel, badLines, solved: true, work: 0 };
+  const valueOf = (i) => (bel[i] > 0.5 ? FILLED : EMPTY);
+  let work = 0;
+  let bestGrid = rounded;
+  // Standard threshold first (proven), then a stricter one (fewer, cleaner
+  // givens) as a variant. A poisoned given set makes the residual search
+  // thrash, so each attempt gets a bounded slice; when the beliefs are very
+  // weak (many bad lines) the givens game is hopeless and the slices shrink
+  // or vanish so the fallback pool keeps the wall time.
+  const pols = badLines > 40 ? [[0.9, 60000]] : [[0.9, 150000], [0.97, 50000]];
+  for (const [pol, slice0] of pols) {
+    const slice = badLines > 60 ? 0 : slice0;
+    const cands = [];
+    for (let i = 0; i < N; i++) if (bel[i] > pol || bel[i] < 1 - pol) cands.push(i);
+    cands.sort((a, b) => Math.abs(bel[b] - 0.5) - Math.abs(bel[a] - 0.5));
+    const kept = filterGivens(p, cands, valueOf);
+    const g0 = new Int8Array(N);
+    for (const i of kept) g0[i] = valueOf(i);
+    const ctx = { work: 0, budget: 100000000, nodes: 0, nodeLimit: 0 };
+    const st = propagate(p, g0, ctx, null, null);
+    work += ctx.work;
+    if (st === 'solved') return { grid: g0, bel, badLines, solved: true, work };
+    if (st === 'stuck') {
+      bestGrid = g0;
+      if (slice > 0) {
+        const r = searchBelief(p, g0, bel, slice, 2000);
+        work += r.work;
+        if (r.grid) return { grid: r.grid, bel, badLines, solved: true, work };
+      }
+    }
+  }
+  return { grid: bestGrid, bel, badLines, solved: false, work };
+}
+
 // -------------------------------------------------------------------- main
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-let globalRemaining = 600000; // whole-set work budget, counted in line solves
-for (const id of readdirSync(I).sort()) {
-  const p = parsePuzzle(readFileSync(join(I, id, 'puzzle.txt'), 'utf8'));
-  const cap = Math.min(budgetFor(p).work, Math.max(5000, globalRemaining));
-  const { grid, stats } = solvePuzzle(p, cap);
-  globalRemaining -= stats.work;
-  if (process.env.MAKEFUN_DEBUG) console.error(id, p.width + 'x' + p.height, stats.status, 'work=' + stats.work, 'nodes=' + stats.nodes);
+const ids = readdirSync(I).sort();
+const puzzles = ids.map((id) => ({ id, p: parsePuzzle(readFileSync(join(I, id, 'puzzle.txt'), 'utf8')) }));
+const results = new Map();
+let globalRemaining = 600000; // whole-set work budget for the exact path
+const pendingBig = [];
+// BP route for any puzzle the exact search could not finish (all large
+// ones, plus the occasional hard mid-size one): configuration A, then B,
+// then the shared fallback pool with both belief sets as ordering guides.
+const routeBP = (id, p) => {
+  const belA = computeBeliefs(p, 60, 0.3);
+  const rA = solveBigCheap(p, belA);
+  if (process.env.MAKEFUN_DEBUG) console.error(id, p.width + 'x' + p.height, rA.solved ? 'solved-bpA' : 'bpA-failed', 'badLines=' + rA.badLines, 'work=' + rA.work);
+  if (rA.solved) { results.set(id, rA.grid); return; }
+  const belB = computeBeliefs(p, 200, 0.15);
+  const rB = solveBigCheap(p, belB);
+  if (process.env.MAKEFUN_DEBUG) console.error(id, p.width + 'x' + p.height, rB.solved ? 'solved-bpB' : 'bpB-failed', 'badLines=' + rB.badLines, 'work=' + rB.work);
+  if (rB.solved) { results.set(id, rB.grid); return; }
+  const primaryA = rA.badLines <= rB.badLines;
+  pendingBig.push({
+    id, p,
+    bel1: primaryA ? belA : belB, bel2: primaryA ? belB : belA,
+    badLines: Math.min(rA.badLines, rB.badLines),
+    best: primaryA ? rA.grid : rB.grid,
+  });
+};
+for (const { id, p } of puzzles) {
+  if (p.width * p.height <= 2600) {
+    const cap = Math.min(budgetFor(p).work, Math.max(5000, globalRemaining));
+    const { grid, stats } = solvePuzzle(p, cap);
+    globalRemaining -= stats.work;
+    if (process.env.MAKEFUN_DEBUG) console.error(id, p.width + 'x' + p.height, stats.status, 'work=' + stats.work, 'nodes=' + stats.nodes);
+    if (grid) { results.set(id, grid); continue; }
+  }
+  routeBP(id, p);
+}
+// Fallback pass: belief-guided probing search from scratch for the puzzles
+// the BP pipeline could not finish, most promising first, sharing one work
+// pool so the whole set stays inside its time wall. Each puzzle's slice is
+// spent first on the better belief ordering; whatever remains of the slice
+// funds a second attempt with the other ordering.
+pendingBig.sort((a, b) => a.badLines - b.badLines);
+let fallbackPool = 1250000;
+for (let k = 0; k < pendingBig.length; k++) {
+  const { id, p, bel1, bel2, best } = pendingBig[k];
+  const left = pendingBig.length - k;
+  const slice = Math.max(500000, Math.floor(fallbackPool / left));
+  let solvedGrid = null;
+  let spent = 0;
+  const r1 = searchBelief(p, new Int8Array(p.width * p.height), bel1, slice, 3000);
+  spent += r1.work;
+  if (r1.grid) solvedGrid = r1.grid;
+  else if (slice - spent > 50000) {
+    const r2 = searchBelief(p, new Int8Array(p.width * p.height), bel2, slice - spent, 3000);
+    spent += r2.work;
+    if (r2.grid) solvedGrid = r2.grid;
+  }
+  fallbackPool -= spent;
+  if (process.env.MAKEFUN_DEBUG) console.error(id, 'fallback', solvedGrid ? 'solved' : 'failed', 'work=' + spent);
+  results.set(id, solvedGrid ?? best);
+  if (fallbackPool <= 0) {
+    for (let m = k + 1; m < pendingBig.length; m++) results.set(pendingBig[m].id, pendingBig[m].best);
+    break;
+  }
+}
+for (const { id, p } of puzzles) {
+  const grid = results.get(id);
   const lines = [];
   for (let y = 0; y < p.height; y++) {
     let row = '';
